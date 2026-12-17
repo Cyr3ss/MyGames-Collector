@@ -236,47 +236,92 @@ def load_last_checks() -> Dict[str, Any]:
         return {}
 
 def parse_cooldown_text(text: str) -> Optional[int]:
-    """Parses live countdown strings like '21h 47m', '45m', '1d 2h' into exact seconds."""
+    """Parses live countdown strings like '21h 47m', '45m', '0M 0S', '1d 2h' into seconds.
+    For minute-truncated strings (no seconds shown), rounds up by +60s to avoid waking up early.
+    """
     if not text:
         return None
     text = text.lower().strip()
-    days = 0
-    hours = 0
-    mins = 0
     d_match = re.search(r'(\d+)\s*d', text)
-    if d_match:
-        days = int(d_match.group(1))
     h_match = re.search(r'(\d+)\s*h', text)
-    if h_match:
-        hours = int(h_match.group(1))
     m_match = re.search(r'(\d+)\s*m', text)
-    if m_match:
-        mins = int(m_match.group(1))
     s_match = re.search(r'(\d+)\s*s', text)
+
+    if not (d_match or h_match or m_match or s_match):
+        return None
+
+    days = int(d_match.group(1)) if d_match else 0
+    hours = int(h_match.group(1)) if h_match else 0
+    mins = int(m_match.group(1)) if m_match else 0
     secs = int(s_match.group(1)) if s_match else 0
+
     total = days * 86400 + hours * 3600 + mins * 60 + secs
-    return total if total > 0 else None
+    if total == 0:
+        return 0
+    if s_match is None:
+        total += 60
+    return total
+
+def compute_next_wr_reset_unix(now_unix: Optional[int] = None) -> int:
+    """Computes the next official War Robots Web Shop daily reset timestamp (21:00:00 UTC)."""
+    base_ts = int(now_unix if now_unix is not None else time.time())
+    now_utc = datetime.datetime.fromtimestamp(base_ts, tz=datetime.timezone.utc)
+    reset_dt = now_utc.replace(hour=21, minute=0, second=0, microsecond=0)
+    if reset_dt.timestamp() <= base_ts + 60:
+        reset_dt += datetime.timedelta(days=1)
+    return int(reset_dt.timestamp())
 
 def save_last_check(game: str, status_type: str, message: str, items: list = None, exact_seconds_left: int = None, timer_str: str = None):
     checks = load_last_checks()
     existing = checks.get(game, {})
-    today_str = datetime.datetime.now().strftime("%Y-%m-%d")
+    now_unix = int(time.time())
 
-    # If already successfully collected or claimed today, don't let a subsequent error overwrite success
-    if status_type == "error" and existing.get("timestamp", "").startswith(today_str):
-        if existing.get("status_type") in ("collected", "already_claimed"):
-            add_log("DEBUG", f"Preserving today's successful status for {game} instead of overwriting with error.")
+    # If an active, unexpired cooldown already exists, don't overwrite it with an error
+    if status_type == "error":
+        existing_reset = existing.get("next_reset_unix")
+        if not existing_reset and existing.get("status_type") in ("collected", "already_claimed") and existing.get("exact_seconds_left"):
+            existing_reset = existing.get("unix_timestamp", 0) + existing.get("exact_seconds_left", 0)
+        if existing_reset and existing_reset > now_unix:
+            add_log("DEBUG", f"Preserving active cooldown for {game} instead of overwriting with error.")
             return
 
-    checks[game] = {
-        "status_type": status_type,
-        "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "unix_timestamp": int(time.time()),
-        "message": message,
-        "items": items or [],
-        "exact_seconds_left": exact_seconds_left if exact_seconds_left is not None else existing.get("exact_seconds_left"),
-        "timer_str": timer_str if timer_str is not None else existing.get("timer_str")
-    }
+        checks[game] = {
+            "status_type": status_type,
+            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "unix_timestamp": now_unix,
+            "message": message,
+            "items": items or [],
+            "exact_seconds_left": None,
+            "next_reset_unix": None,
+            "timer_str": None
+        }
+    else:
+        if exact_seconds_left is not None and exact_seconds_left > 0:
+            final_exact_sec = int(exact_seconds_left)
+            next_reset_unix = now_unix + final_exact_sec
+        elif exact_seconds_left == 0:
+            # Website showed 0M 0S right on the reset boundary -> short 30s retry
+            final_exact_sec = 30
+            next_reset_unix = now_unix + 30
+        else:
+            if status_type in ("collected", "already_claimed"):
+                next_reset_unix = compute_next_wr_reset_unix(now_unix)
+                final_exact_sec = max(60, next_reset_unix - now_unix)
+            else:
+                final_exact_sec = None
+                next_reset_unix = None
+
+        checks[game] = {
+            "status_type": status_type,
+            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "unix_timestamp": now_unix,
+            "message": message,
+            "items": items or [],
+            "exact_seconds_left": final_exact_sec,
+            "next_reset_unix": next_reset_unix,
+            "timer_str": timer_str
+        }
+
     try:
         with open(LAST_CHECKS_PATH, "w", encoding="utf-8") as f:
             json.dump(checks, f, ensure_ascii=False, indent=2)
@@ -569,6 +614,70 @@ class WarRobotsCollector:
                         time.sleep(2.5)
                         add_log("SUCCESS", f"[{self.name}] Player account linked successfully!")
 
+    def _read_countdown_timer(self, page: Page) -> tuple[str, Optional[int]]:
+        """Reads the live countdown timer from the War Robots Web Shop DOM."""
+        for sel in ['.shop-free-daily-gift__next-timer', '.shop-countdown-badge__label', '.shop-countdown-badge']:
+            try:
+                el = page.query_selector(sel)
+                if el:
+                    txt = (el.inner_text() or "").strip()
+                    parsed = parse_cooldown_text(txt)
+                    if parsed is not None:
+                        return txt, parsed
+            except Exception:
+                pass
+
+        try:
+            cta = page.query_selector('.shop-free-daily-gift__cta')
+            if cta:
+                txt = (cta.inner_text() or "").strip()
+                m = re.search(r'(\d+\s*[dhms](?:\s*\d+\s*[dhms])*)', txt, re.I)
+                if m:
+                    timer_txt = m.group(1).strip()
+                    parsed = parse_cooldown_text(timer_txt)
+                    if parsed is not None:
+                        return timer_txt, parsed
+        except Exception:
+            pass
+
+        return "", None
+
+    def _is_claim_btn_disabled(self, claim_btn, timer_text: str) -> bool:
+        """Checks whether the daily gift claim button is disabled / on cooldown."""
+        if not claim_btn:
+            return False
+        btn_text = (claim_btn.inner_text() or "").lower()
+        return (
+            not claim_btn.is_enabled()
+            or claim_btn.get_attribute("disabled") is not None
+            or "disabled" in (claim_btn.get_attribute("class") or "").lower()
+            or claim_btn.get_attribute("aria-disabled") == "true"
+            or (timer_text != "" and "next reward" in btn_text)
+        )
+
+    def _read_post_claim_timer(self, page: Page) -> tuple[str, Optional[int]]:
+        """Dismisses any open modal and reads the fresh post-claim cooldown timer from the shop."""
+        try:
+            close_btn = page.query_selector('.ui-close-button, button:has-text("DONE"), button:has-text("CLOSE"), button:has-text("OK"), button:has-text("Готово")')
+            if close_btn and close_btn.is_visible():
+                close_btn.click()
+            else:
+                page.keyboard.press("Escape")
+        except Exception:
+            pass
+
+        time.sleep(1.5)
+        timer_text, exact_sec = self._read_countdown_timer(page)
+        if exact_sec is None:
+            try:
+                page.goto(self.shop_url, wait_until="domcontentloaded", timeout=30000)
+                time.sleep(3.5)
+                self._ensure_logged_in(page)
+                timer_text, exact_sec = self._read_countdown_timer(page)
+            except Exception:
+                pass
+        return timer_text, exact_sec
+
     def collect(self, page: Page) -> Dict[str, Any]:
         result = {"game": self.name, "success": False, "items_collected": [], "message": ""}
         if not self.player_id:
@@ -608,25 +717,34 @@ class WarRobotsCollector:
                 pass
 
             # Check official website live countdown timer
-            countdown_el = page.query_selector('.shop-countdown-badge__label, .shop-free-daily-gift__next-timer, .shop-countdown-badge')
-            timer_text = countdown_el.inner_text().strip() if countdown_el else ""
-            exact_sec = parse_cooldown_text(timer_text) if timer_text else None
+            timer_text, exact_sec = self._read_countdown_timer(page)
+            is_disabled = self._is_claim_btn_disabled(claim_btn, timer_text)
 
-            # Check if button is disabled (already claimed)
-            btn_text = (claim_btn.inner_text() or "").lower()
-            is_disabled = (
-                not claim_btn.is_enabled()
-                or claim_btn.get_attribute("disabled") is not None
-                or "disabled" in (claim_btn.get_attribute("class") or "").lower()
-                or claim_btn.get_attribute("aria-disabled") == "true"
-                or (timer_text != "" and "next reward" in btn_text)
-            )
+            # Handle 0M 0S boundary cleanly: wait 5s and refresh once
+            if is_disabled and exact_sec == 0:
+                add_log("INFO", f"[{self.name}] Timer at 0M 0S, waiting 5s and refreshing...")
+                time.sleep(5.0)
+                page.goto(self.shop_url, wait_until="domcontentloaded", timeout=30000)
+                time.sleep(3.5)
+                self._ensure_logged_in(page)
+                claim_btn = page.query_selector('.shop-free-daily-gift__cta, button:has-text("CLAIM")')
+                timer_text, exact_sec = self._read_countdown_timer(page)
+                is_disabled = self._is_claim_btn_disabled(claim_btn, timer_text)
+                if is_disabled:
+                    result["success"] = True
+                    result["status_type"] = "already_claimed"
+                    result["exact_seconds_left"] = exact_sec if (exact_sec and exact_sec > 0) else 30
+                    result["timer_str"] = timer_text
+                    result["message"] = f"Daily free gift has already been claimed for today (Next in {timer_text or '30s'})."
+                    add_log("INFO", f"[{self.name}] {result['message']}")
+                    return result
+
             if is_disabled:
                 result["success"] = True
                 result["status_type"] = "already_claimed"
                 result["exact_seconds_left"] = exact_sec
                 result["timer_str"] = timer_text
-                result["message"] = f"Daily free gift has already been claimed for today (Next in {timer_text or '24h'})."
+                result["message"] = f"Daily free gift has already been claimed for today (Next in {timer_text or 'next reset'})."
                 add_log("INFO", f"[{self.name}] {result['message']}")
                 return result
 
@@ -637,11 +755,13 @@ class WarRobotsCollector:
                 claim_btn.click(timeout=5000)
                 time.sleep(2.0)
             except Exception as click_err:
-                err_text = str(click_err).lower()
-                if "not enabled" in err_text or "disabled" in err_text or "timeout" in err_text:
+                cur_timer, cur_sec = self._read_countdown_timer(page)
+                if self._is_claim_btn_disabled(claim_btn, cur_timer) or (cur_sec is not None and cur_sec > 0):
                     result["success"] = True
                     result["status_type"] = "already_claimed"
-                    result["message"] = "Daily free gift has already been claimed for today."
+                    result["exact_seconds_left"] = cur_sec
+                    result["timer_str"] = cur_timer
+                    result["message"] = f"Daily free gift has already been claimed for today (Next in {cur_timer or 'next reset'})."
                     add_log("INFO", f"[{self.name}] {result['message']}")
                     return result
                 raise click_err
@@ -650,48 +770,94 @@ class WarRobotsCollector:
             modal_btn = page.query_selector('.product-info-step__buy, [role="dialog"] button:has-text("CLAIM"), button:has-text("CLAIM").ui-button-primary--large')
             if modal_btn and modal_btn.is_visible():
                 if not modal_btn.is_enabled() or modal_btn.get_attribute("disabled") is not None:
-                    result["success"] = True
-                    result["status_type"] = "already_claimed"
-                    result["message"] = "Daily free gift has already been claimed for today."
-                    add_log("INFO", f"[{self.name}] {result['message']}")
+                    cur_timer, cur_sec = self._read_post_claim_timer(page)
+                    if cur_sec is not None or self._is_claim_btn_disabled(page.query_selector('.shop-free-daily-gift__cta'), cur_timer):
+                        result["success"] = True
+                        result["status_type"] = "already_claimed"
+                        result["exact_seconds_left"] = cur_sec
+                        result["timer_str"] = cur_timer
+                        result["message"] = f"Daily free gift has already been claimed for today (Next in {cur_timer or 'next reset'})."
+                        add_log("INFO", f"[{self.name}] {result['message']}")
+                        return result
+                    result["success"] = False
+                    result["status_type"] = "error"
+                    result["message"] = "Confirmation button disabled unexpectedly while gift appears available."
+                    add_log("WARNING", f"[{self.name}] {result['message']}")
                     return result
                 try:
                     modal_btn.click(timeout=5000)
-                    time.sleep(4.0)
+                    # Poll for confirmation response up to 8s
+                    text_after = ""
+                    for _ in range(16):
+                        time.sleep(0.5)
+                        text_after = page.inner_text('body').lower()
+                        if (
+                            "thank you for your purchase" in text_after
+                            or "has been sent to your in-game account" in text_after
+                            or "успешно" in text_after
+                            or "purchase limit exceeded" in text_after
+                            or "limit exceeded" in text_after
+                        ):
+                            break
                 except Exception as modal_err:
-                    err_text = str(modal_err).lower()
-                    if "not enabled" in err_text or "disabled" in err_text or "timeout" in err_text:
+                    cur_timer, cur_sec = self._read_post_claim_timer(page)
+                    if cur_sec is not None and cur_sec > 0:
                         result["success"] = True
                         result["status_type"] = "already_claimed"
-                        result["message"] = "Daily free gift has already been claimed for today."
+                        result["exact_seconds_left"] = cur_sec
+                        result["timer_str"] = cur_timer
+                        result["message"] = f"Daily free gift has already been claimed for today (Next in {cur_timer})."
                         add_log("INFO", f"[{self.name}] {result['message']}")
                         return result
                     raise modal_err
+            else:
+                text_after = page.inner_text('body').lower()
 
             # Check purchase modal response
-            text_after = page.inner_text('body').lower()
             if "thank you for your purchase" in text_after or "has been sent to your in-game account" in text_after or "успешно" in text_after:
                 result["success"] = True
                 result["status_type"] = "collected"
                 result["items_collected"].append(item_name)
                 result["message"] = f"Successfully claimed: {item_name}!"
                 add_log("SUCCESS", f"[{self.name}] {result['message']}")
+                post_timer_text, post_exact_sec = self._read_post_claim_timer(page)
+                result["exact_seconds_left"] = post_exact_sec
+                result["timer_str"] = post_timer_text or None
+                if post_timer_text:
+                    add_log("INFO", f"[{self.name}] Next reward timer from shop: {post_timer_text}")
             elif "purchase limit exceeded" in text_after or "limit exceeded" in text_after or "something went wrong" in text_after:
+                post_timer_text, post_exact_sec = self._read_post_claim_timer(page)
                 result["success"] = True
                 result["status_type"] = "already_claimed"
-                result["message"] = "Daily free gift has already been claimed for today."
+                result["exact_seconds_left"] = post_exact_sec
+                result["timer_str"] = post_timer_text or None
+                result["message"] = f"Daily free gift has already been claimed for today (Next in {post_timer_text or 'next reset'})."
                 add_log("INFO", f"[{self.name}] {result['message']}")
             else:
+                # Verify actual store state after reloading instead of blindly assuming already_claimed
                 try:
                     close_btn = page.query_selector('.ui-close-button, button:has-text("DONE"), button:has-text("CLOSE")')
                     if close_btn and close_btn.is_visible():
                         close_btn.click()
                 except Exception:
                     pass
-                result["success"] = True
-                result["status_type"] = "already_claimed"
-                result["message"] = "Daily gift already claimed or limit reached."
-                add_log("INFO", f"[{self.name}] {result['message']}")
+                page.goto(self.shop_url, wait_until="domcontentloaded", timeout=30000)
+                time.sleep(3.5)
+                self._ensure_logged_in(page)
+                recheck_btn = page.query_selector('.shop-free-daily-gift__cta, button:has-text("CLAIM")')
+                post_timer_text, post_exact_sec = self._read_countdown_timer(page)
+                if self._is_claim_btn_disabled(recheck_btn, post_timer_text) or (post_exact_sec is not None and post_exact_sec > 0):
+                    result["success"] = True
+                    result["status_type"] = "already_claimed"
+                    result["exact_seconds_left"] = post_exact_sec
+                    result["timer_str"] = post_timer_text
+                    result["message"] = f"Daily free gift has already been claimed for today (Next in {post_timer_text or 'next reset'})."
+                    add_log("INFO", f"[{self.name}] {result['message']}")
+                else:
+                    result["success"] = False
+                    result["status_type"] = "error"
+                    result["message"] = "Claim confirmation not received and gift is still available. Will retry."
+                    add_log("WARNING", f"[{self.name}] {result['message']}")
 
         except Exception as e:
             result["success"] = False
@@ -843,7 +1009,8 @@ def api_get_status():
         "last_run_status": STATE["last_run_status"],
         "has_session": True,
         "daemon_enabled": daemon_enabled,
-        "next_daemon_run_in": next_run_in
+        "next_daemon_run_in": next_run_in,
+        "wr_cooldown": wr_cd
     }
 
 @app.post("/api/daemon/toggle")
@@ -884,51 +1051,73 @@ def api_clear_history():
 @app.get("/api/rewards/cooldowns")
 def api_get_cooldowns():
     checks = load_last_checks()
-    now = datetime.datetime.now()
+    now_unix = int(time.time())
 
     wr_check = checks.get("War Robots", {})
-    wr_claimed_today = False
-    wr_status_type = "ready"
-    wr_seconds = 0
+    wr_status_type = wr_check.get("status_type", "")
+    img_url = "https://market.my.games/s3/media/2026/10/22/9b21a096c25aaa56c9bdfad9106e7c86.png"
 
-    # 0. Check live countdown timer from the official game shop
-    exact_sec = wr_check.get("exact_seconds_left")
-    unix_ts = wr_check.get("unix_timestamp", 0)
-    if exact_sec is not None and unix_ts > 0:
-        elapsed = int(time.time() - unix_ts)
-        remaining = max(0, int(exact_sec - elapsed))
+    # If the last check was an error and there is no active unexpired reset timestamp -> ready now
+    if wr_status_type == "error" and not ((wr_check.get("next_reset_unix") or 0) > now_unix):
+        return {
+            "war_robots": {
+                "status": "ready",
+                "claimed": False,
+                "seconds_left": 0,
+                "title": "Daily Free Gift (Data Pad / Resources)",
+                "image_url": img_url
+            }
+        }
+
+    # Priority 1: Explicit next_reset_unix
+    next_reset_unix = wr_check.get("next_reset_unix")
+    if next_reset_unix is not None and next_reset_unix > 0:
+        remaining = max(0, int(next_reset_unix - now_unix))
         if remaining > 0:
             return {
                 "war_robots": {
-                    "status": "already_claimed",
+                    "status": wr_status_type if wr_status_type in ("collected", "already_claimed", "no_rewards") else "already_claimed",
                     "claimed": True,
                     "seconds_left": remaining,
                     "title": "Daily Free Gift (Data Pad / Resources)",
-                    "image_url": "https://market.my.games/s3/media/2026/10/22/9b21a096c25aaa56c9bdfad9106e7c86.png"
+                    "image_url": img_url
                 }
             }
-        else:
-            # Exact cooldown from official store has elapsed -> ready to collect now!
-            return {
-                "war_robots": {
-                    "status": "ready",
-                    "claimed": False,
-                    "seconds_left": 0,
-                    "title": "Daily Free Gift (Data Pad / Resources)",
-                    "image_url": "https://market.my.games/s3/media/2026/10/22/9b21a096c25aaa56c9bdfad9106e7c86.png"
-                }
+        return {
+            "war_robots": {
+                "status": "ready",
+                "claimed": False,
+                "seconds_left": 0,
+                "title": "Daily Free Gift (Data Pad / Resources)",
+                "image_url": img_url
             }
+        }
 
-    # 1. Determine latest claim timestamp from last_checks
+    # Priority 2: Legacy entries without next_reset_unix
+    exact_sec = wr_check.get("exact_seconds_left")
+    unix_ts = wr_check.get("unix_timestamp", 0)
+    if wr_status_type in ("collected", "already_claimed") and exact_sec is not None and unix_ts > 0:
+        remaining = max(0, int(unix_ts + exact_sec - now_unix))
+        return {
+            "war_robots": {
+                "status": wr_status_type if remaining > 0 else "ready",
+                "claimed": remaining > 0,
+                "seconds_left": remaining,
+                "title": "Daily Free Gift (Data Pad / Resources)",
+                "image_url": img_url
+            }
+        }
+
+    # Priority 3: Fallback from last_claim_dt / history.json aligned to 21:00 UTC reset
     last_ts_str = wr_check.get("timestamp", "")
     last_claim_dt = None
-    if last_ts_str:
+    effective_status = wr_status_type
+    if last_ts_str and wr_status_type in ("collected", "already_claimed"):
         try:
             last_claim_dt = datetime.datetime.strptime(last_ts_str, "%Y-%m-%d %H:%M:%S")
         except Exception:
             pass
 
-    # 2. Also check history for the latest successful collection
     for h in load_history():
         if h.get("game") == "War Robots" and h.get("status") == "success":
             h_ts_str = h.get("timestamp", "")
@@ -938,33 +1127,31 @@ def api_get_cooldowns():
                     h_dt = datetime.datetime.strptime(h_ts_str, fmt)
                     if last_claim_dt is None or h_dt > last_claim_dt:
                         last_claim_dt = h_dt
-                        wr_check["status_type"] = "collected"
+                        effective_status = "collected"
                 except Exception:
                     pass
             break
 
-    # 3. Check elapsed time from latest claim
-    if last_claim_dt:
-        elapsed_sec = (now - last_claim_dt).total_seconds()
-        # Cooldown is 20 hours minimum (daily reset cycle)
-        if elapsed_sec < 20 * 3600:
-            st = wr_check.get("status_type", "already_claimed")
-            if st in ("collected", "already_claimed"):
-                wr_claimed_today = True
-                wr_status_type = st
-                wr_seconds = max(0, int(24 * 3600 - elapsed_sec))
-            elif st == "no_rewards":
-                wr_claimed_today = True
-                wr_status_type = "no_rewards"
-                wr_seconds = max(0, int(24 * 3600 - elapsed_sec))
+    if last_claim_dt and effective_status in ("collected", "already_claimed"):
+        next_reset = compute_next_wr_reset_unix(int(last_claim_dt.timestamp()))
+        if now_unix < next_reset:
+            return {
+                "war_robots": {
+                    "status": effective_status,
+                    "claimed": True,
+                    "seconds_left": int(next_reset - now_unix),
+                    "title": "Daily Free Gift (Data Pad / Resources)",
+                    "image_url": img_url
+                }
+            }
 
     return {
         "war_robots": {
-            "status": wr_status_type,
-            "claimed": wr_claimed_today,
-            "seconds_left": wr_seconds,
+            "status": "ready",
+            "claimed": False,
+            "seconds_left": 0,
             "title": "Daily Free Gift (Data Pad / Resources)",
-            "image_url": "https://market.my.games/s3/media/2026/10/22/9b21a096c25aaa56c9bdfad9106e7c86.png"
+            "image_url": img_url
         }
     }
 
@@ -1178,9 +1365,6 @@ def daemon_worker():
                 continue
 
             last_run = STATE.get("last_daemon_run", 0)
-            # Minimum 5-minute debounce between automatic collection attempts to prevent retry spam on errors
-            if now - last_run < 300:
-                continue
 
             # Detect wake-up from sleep or hibernate (gap > 3 minutes)
             is_wake_up = gap > 180
@@ -1188,15 +1372,31 @@ def daemon_worker():
             # Check website cooldown timestamp
             checks = load_last_checks()
             wr_check = checks.get("War Robots", {})
+            wr_status = wr_check.get("status_type", "")
             exact_sec = wr_check.get("exact_seconds_left")
             unix_ts = wr_check.get("unix_timestamp", 0)
+
+            reset_ts = None
+            if wr_status != "error":
+                if wr_check.get("next_reset_unix"):
+                    reset_ts = wr_check.get("next_reset_unix")
+                elif exact_sec is not None and unix_ts > 0:
+                    reset_ts = unix_ts + exact_sec
+
+            # Debounce: 5-minute retry backoff for errors/no reset_ts; 25s minimum gap when tracking exact reset_ts
+            if wr_status == "error" or not reset_ts:
+                if now - last_run < 300:
+                    continue
+            else:
+                if now - last_run < 25:
+                    continue
 
             should_collect = False
             trigger_reason = ""
 
-            if exact_sec is not None and unix_ts > 0:
-                # Trust website data! Target time is unix_ts + exact_sec + 5s buffer
-                target_time = unix_ts + exact_sec + COOLDOWN_SAFETY_MARGIN_SEC
+            if reset_ts:
+                # Trust website data! Target time is reset_ts + 5s buffer
+                target_time = reset_ts + COOLDOWN_SAFETY_MARGIN_SEC
                 if now >= target_time:
                     should_collect = True
                     trigger_reason = "daemon_cooldown_expired"

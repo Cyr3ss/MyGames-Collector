@@ -648,6 +648,17 @@ async function pollStatusAndLogs() {
         }
       }
 
+      // Resync card cooldown from server status so laptop sleep/hibernation never leaves a stale timer
+      if (status.wr_cooldown) {
+        const prevClaimed = wrCooldownData?.claimed;
+        const serverSec = status.wr_cooldown.seconds_left || 0;
+        wrCooldownData = status.wr_cooldown;
+        if (prevClaimed !== wrCooldownData.claimed || Math.abs(wrCooldownSec - serverSec) > 3) {
+          wrCooldownSec = serverSec;
+          updateCooldownDisplay();
+        }
+      }
+
       // Daemon status
       isDaemonEnabled = !!status.daemon_enabled;
       daemonNextRunSec = status.next_daemon_run_in || 0;
