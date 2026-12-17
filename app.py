@@ -138,10 +138,14 @@ def set_windows_autostart(enable: bool) -> bool:
 # =====================================================================
 
 LOG_BUFFER: List[Dict[str, Any]] = []
+LOG_BASE_INDEX: int = 0
 LOG_LOCK = threading.Lock()
+FILE_LOCK = threading.RLock()
+COLLECTION_LOCK = threading.Lock()
 
 def add_log(level: str, message: str):
     """Print log to stdout and append to in-memory buffer for GUI."""
+    global LOG_BASE_INDEX
     t_str = time.strftime("%H:%M:%S")
     lvl = level.upper()
     print(f"[{t_str}] {lvl:<7} | {message}")
@@ -149,6 +153,7 @@ def add_log(level: str, message: str):
         LOG_BUFFER.append({"time": t_str, "level": lvl, "message": message})
         if len(LOG_BUFFER) > 500:
             LOG_BUFFER.pop(0)
+            LOG_BASE_INDEX += 1
 
 
 # =====================================================================
@@ -179,28 +184,42 @@ DEFAULT_CONFIG = {
     }
 }
 
+def _atomic_write_text(path: Path, content: str):
+    """Atomically writes text to disk using a temp file + os.replace to prevent corruption."""
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+
 def load_config() -> Dict[str, Any]:
-    if not CONFIG_PATH.exists():
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            yaml.dump(DEFAULT_CONFIG, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
-        return DEFAULT_CONFIG.copy()
+    with FILE_LOCK:
+        if not CONFIG_PATH.exists():
+            cfg_copy = json.loads(json.dumps(DEFAULT_CONFIG))
+            _atomic_write_text(CONFIG_PATH, yaml.dump(cfg_copy, allow_unicode=True, default_flow_style=False, sort_keys=False))
+            return cfg_copy
 
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f) or {}
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = yaml.safe_load(f) or {}
+        except Exception as e:
+            add_log("WARNING", f"Could not parse config.yaml ({e}), using defaults.")
+            cfg = {}
 
-    # Guard against missing configuration sections
-    for k, v in DEFAULT_CONFIG.items():
-        if k not in cfg:
-            cfg[k] = v
-        elif isinstance(v, dict):
-            for sub_k, sub_v in v.items():
-                if sub_k not in cfg[k]:
-                    cfg[k][sub_k] = sub_v
-    return cfg
+        # Guard against missing configuration sections without mutating DEFAULT_CONFIG
+        for k, v in DEFAULT_CONFIG.items():
+            if k not in cfg or not isinstance(cfg[k], type(v)):
+                cfg[k] = json.loads(json.dumps(v))
+            elif isinstance(v, dict):
+                for sub_k, sub_v in v.items():
+                    if sub_k not in cfg[k]:
+                        cfg[k][sub_k] = json.loads(json.dumps(sub_v))
+        return cfg
 
 def save_config(cfg: Dict[str, Any]):
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        yaml.dump(cfg, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+    with FILE_LOCK:
+        _atomic_write_text(CONFIG_PATH, yaml.dump(cfg, allow_unicode=True, default_flow_style=False, sort_keys=False))
 
 
 # =====================================================================
@@ -208,32 +227,34 @@ def save_config(cfg: Dict[str, Any]):
 # =====================================================================
 
 def load_history() -> List[Dict[str, Any]]:
-    if not HISTORY_PATH.exists():
-        return []
-    try:
-        with open(HISTORY_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return []
+    with FILE_LOCK:
+        if not HISTORY_PATH.exists():
+            return []
+        try:
+            with open(HISTORY_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return []
 
 def save_history_entry(entry: Dict[str, Any]):
-    history = load_history()
-    history.insert(0, entry)
-    history = history[:100]  # Keep the last 100 entries
-    try:
-        with open(HISTORY_PATH, "w", encoding="utf-8") as f:
-            json.dump(history, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        add_log("DEBUG", f"Could not save history: {e}")
+    with FILE_LOCK:
+        history = load_history()
+        history.insert(0, entry)
+        history = history[:100]  # Keep the last 100 entries
+        try:
+            _atomic_write_text(HISTORY_PATH, json.dumps(history, ensure_ascii=False, indent=2))
+        except Exception as e:
+            add_log("DEBUG", f"Could not save history: {e}")
 
 def load_last_checks() -> Dict[str, Any]:
-    if not LAST_CHECKS_PATH.exists():
-        return {}
-    try:
-        with open(LAST_CHECKS_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    with FILE_LOCK:
+        if not LAST_CHECKS_PATH.exists():
+            return {}
+        try:
+            with open(LAST_CHECKS_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
 
 def parse_cooldown_text(text: str) -> Optional[int]:
     """Parses live countdown strings like '21h 47m', '45m', '0M 0S', '1d 2h' into seconds.
@@ -272,61 +293,61 @@ def compute_next_wr_reset_unix(now_unix: Optional[int] = None) -> int:
     return int(reset_dt.timestamp())
 
 def save_last_check(game: str, status_type: str, message: str, items: list = None, exact_seconds_left: int = None, timer_str: str = None):
-    checks = load_last_checks()
-    existing = checks.get(game, {})
-    now_unix = int(time.time())
+    with FILE_LOCK:
+        checks = load_last_checks()
+        existing = checks.get(game, {})
+        now_unix = int(time.time())
 
-    # If an active, unexpired cooldown already exists, don't overwrite it with an error
-    if status_type == "error":
-        existing_reset = existing.get("next_reset_unix")
-        if not existing_reset and existing.get("status_type") in ("collected", "already_claimed") and existing.get("exact_seconds_left"):
-            existing_reset = existing.get("unix_timestamp", 0) + existing.get("exact_seconds_left", 0)
-        if existing_reset and existing_reset > now_unix:
-            add_log("DEBUG", f"Preserving active cooldown for {game} instead of overwriting with error.")
-            return
+        # If an active, unexpired cooldown already exists, don't overwrite it with an error
+        if status_type == "error":
+            existing_reset = existing.get("next_reset_unix")
+            if not existing_reset and existing.get("status_type") in ("collected", "already_claimed") and existing.get("exact_seconds_left"):
+                existing_reset = existing.get("unix_timestamp", 0) + existing.get("exact_seconds_left", 0)
+            if existing_reset and existing_reset > now_unix:
+                add_log("DEBUG", f"Preserving active cooldown for {game} instead of overwriting with error.")
+                return
 
-        checks[game] = {
-            "status_type": status_type,
-            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "unix_timestamp": now_unix,
-            "message": message,
-            "items": items or [],
-            "exact_seconds_left": None,
-            "next_reset_unix": None,
-            "timer_str": None
-        }
-    else:
-        if exact_seconds_left is not None and exact_seconds_left > 0:
-            final_exact_sec = int(exact_seconds_left)
-            next_reset_unix = now_unix + final_exact_sec
-        elif exact_seconds_left == 0:
-            # Website showed 0M 0S right on the reset boundary -> short 30s retry
-            final_exact_sec = 30
-            next_reset_unix = now_unix + 30
+            checks[game] = {
+                "status_type": status_type,
+                "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "unix_timestamp": now_unix,
+                "message": message,
+                "items": items or [],
+                "exact_seconds_left": None,
+                "next_reset_unix": None,
+                "timer_str": None
+            }
         else:
-            if status_type in ("collected", "already_claimed"):
-                next_reset_unix = compute_next_wr_reset_unix(now_unix)
-                final_exact_sec = max(60, next_reset_unix - now_unix)
+            if exact_seconds_left is not None and exact_seconds_left > 0:
+                final_exact_sec = int(exact_seconds_left)
+                next_reset_unix = now_unix + final_exact_sec
+            elif exact_seconds_left == 0:
+                # Website showed 0M 0S right on the reset boundary -> short 30s retry
+                final_exact_sec = 30
+                next_reset_unix = now_unix + 30
             else:
-                final_exact_sec = None
-                next_reset_unix = None
+                if status_type in ("collected", "already_claimed"):
+                    next_reset_unix = compute_next_wr_reset_unix(now_unix)
+                    final_exact_sec = max(60, next_reset_unix - now_unix)
+                else:
+                    final_exact_sec = None
+                    next_reset_unix = None
 
-        checks[game] = {
-            "status_type": status_type,
-            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "unix_timestamp": now_unix,
-            "message": message,
-            "items": items or [],
-            "exact_seconds_left": final_exact_sec,
-            "next_reset_unix": next_reset_unix,
-            "timer_str": timer_str
-        }
+            checks[game] = {
+                "status_type": status_type,
+                "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "unix_timestamp": now_unix,
+                "message": message,
+                "items": items or [],
+                "exact_seconds_left": final_exact_sec,
+                "next_reset_unix": next_reset_unix,
+                "timer_str": timer_str
+            }
 
-    try:
-        with open(LAST_CHECKS_PATH, "w", encoding="utf-8") as f:
-            json.dump(checks, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        add_log("DEBUG", f"Could not save last checks: {e}")
+        try:
+            _atomic_write_text(LAST_CHECKS_PATH, json.dumps(checks, ensure_ascii=False, indent=2))
+        except Exception as e:
+            add_log("DEBUG", f"Could not save last checks: {e}")
 
 CLAIMS_LOG_PATH = LOGS_DIR / "claims.log"
 CLAIMS_JSONL_PATH = LOGS_DIR / "claims.jsonl"
@@ -567,9 +588,40 @@ class WarRobotsCollector:
         self.player_id = game_cfg.get("player_id", "").strip()
         self.platform = game_cfg.get("platform", "crossplay").lower()
         self.delay = app_cfg.get("action_delay_ms", 1500) / 1000.0
+        self.screenshot_on_error = app_cfg.get("screenshot_on_error", True)
         self.shop_url = game_cfg.get("market_url", "https://shop.warrobots.com/")
         if not self.shop_url or not self.shop_url.startswith("http"):
             self.shop_url = "https://shop.warrobots.com/"
+
+    def _save_error_screenshot(self, page: Page, tag: str = "error"):
+        """Saves a debug screenshot on error and prunes old screenshots beyond 20 files."""
+        if not self.screenshot_on_error:
+            return
+        try:
+            shots_dir = LOGS_DIR / "screenshots"
+            shots_dir.mkdir(parents=True, exist_ok=True)
+            shot_path = shots_dir / f"{tag}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+            page.screenshot(path=str(shot_path))
+            add_log("DEBUG", f"[{self.name}] Error screenshot saved: {shot_path}")
+            pngs = sorted(shots_dir.glob("*.png"), key=lambda p: p.stat().st_mtime)
+            for old in pngs[:-20]:
+                try:
+                    old.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _wait_for_shop_ready(self, page: Page, timeout_ms: int = 15000):
+        """Waits for War Robots Web Shop SPA elements to mount instead of a blind sleep."""
+        try:
+            page.wait_for_selector(
+                '.shop-free-daily-gift__cta, .shop-account-chip, .shop-account-chip__no-account',
+                timeout=timeout_ms
+            )
+        except Exception:
+            pass
+        time.sleep(1.5)
 
     def _dismiss_overlays(self, page: Page):
         try:
@@ -611,8 +663,18 @@ class WarRobotsCollector:
                     cont = page.query_selector('button:has-text("CONTINUE"), button:has-text("Continue"), button:has-text("Продолжить")')
                     if cont and cont.is_visible():
                         cont.click()
-                        time.sleep(2.5)
-                        add_log("SUCCESS", f"[{self.name}] Player account linked successfully!")
+                        linked = False
+                        for _ in range(16):
+                            time.sleep(0.5)
+                            chip = page.query_selector('.shop-account-chip, .shop-account-chip__trigger')
+                            c_txt = (chip.inner_text() or "").strip().upper() if chip else ""
+                            if chip and c_txt and "ENTER YOUR GAME ID" not in c_txt:
+                                linked = True
+                                break
+                        if linked:
+                            add_log("SUCCESS", f"[{self.name}] Player account linked successfully!")
+                        else:
+                            add_log("WARNING", f"[{self.name}] Could not confirm Player ID link within timeout.")
 
     def _read_countdown_timer(self, page: Page) -> tuple[str, Optional[int]]:
         """Reads the live countdown timer from the War Robots Web Shop DOM."""
@@ -671,7 +733,7 @@ class WarRobotsCollector:
         if exact_sec is None:
             try:
                 page.goto(self.shop_url, wait_until="domcontentloaded", timeout=30000)
-                time.sleep(3.5)
+                self._wait_for_shop_ready(page)
                 self._ensure_logged_in(page)
                 timer_text, exact_sec = self._read_countdown_timer(page)
             except Exception:
@@ -689,7 +751,7 @@ class WarRobotsCollector:
         add_log("INFO", f"[{self.name}] Navigating to War Robots Web Shop: {self.shop_url}")
         try:
             page.goto(self.shop_url, wait_until="domcontentloaded", timeout=45000)
-            time.sleep(4.0)
+            self._wait_for_shop_ready(page)
             self._ensure_logged_in(page)
 
             # Check Free Daily Gift section
@@ -701,6 +763,14 @@ class WarRobotsCollector:
                     claim_btn = free_btns[0]
 
             if not claim_btn or not claim_btn.is_visible():
+                shop_loaded = bool(page.query_selector('.shop-account-chip, .shop-account-chip__no-account')) or ("war robots" in (page.title() or "").lower())
+                if not shop_loaded:
+                    self._save_error_screenshot(page, "shop_not_loaded")
+                    result["success"] = False
+                    result["status_type"] = "error"
+                    result["message"] = "Shop page did not finish loading daily gift section. Will retry."
+                    add_log("WARNING", f"[{self.name}] {result['message']}")
+                    return result
                 result["success"] = True
                 result["status_type"] = "no_rewards"
                 result["message"] = "No free daily gift available at this time."
@@ -725,7 +795,7 @@ class WarRobotsCollector:
                 add_log("INFO", f"[{self.name}] Timer at 0M 0S, waiting 5s and refreshing...")
                 time.sleep(5.0)
                 page.goto(self.shop_url, wait_until="domcontentloaded", timeout=30000)
-                time.sleep(3.5)
+                self._wait_for_shop_ready(page)
                 self._ensure_logged_in(page)
                 claim_btn = page.query_selector('.shop-free-daily-gift__cta, button:has-text("CLAIM")')
                 timer_text, exact_sec = self._read_countdown_timer(page)
@@ -779,6 +849,7 @@ class WarRobotsCollector:
                         result["message"] = f"Daily free gift has already been claimed for today (Next in {cur_timer or 'next reset'})."
                         add_log("INFO", f"[{self.name}] {result['message']}")
                         return result
+                    self._save_error_screenshot(page, "modal_disabled")
                     result["success"] = False
                     result["status_type"] = "error"
                     result["message"] = "Confirmation button disabled unexpectedly while gift appears available."
@@ -842,7 +913,7 @@ class WarRobotsCollector:
                 except Exception:
                     pass
                 page.goto(self.shop_url, wait_until="domcontentloaded", timeout=30000)
-                time.sleep(3.5)
+                self._wait_for_shop_ready(page)
                 self._ensure_logged_in(page)
                 recheck_btn = page.query_selector('.shop-free-daily-gift__cta, button:has-text("CLAIM")')
                 post_timer_text, post_exact_sec = self._read_countdown_timer(page)
@@ -854,12 +925,14 @@ class WarRobotsCollector:
                     result["message"] = f"Daily free gift has already been claimed for today (Next in {post_timer_text or 'next reset'})."
                     add_log("INFO", f"[{self.name}] {result['message']}")
                 else:
+                    self._save_error_screenshot(page, "unconfirmed_claim")
                     result["success"] = False
                     result["status_type"] = "error"
                     result["message"] = "Claim confirmation not received and gift is still available. Will retry."
                     add_log("WARNING", f"[{self.name}] {result['message']}")
 
         except Exception as e:
+            self._save_error_screenshot(page, "exception")
             result["success"] = False
             result["status_type"] = "error"
             result["message"] = f"Collection error: {e}"
@@ -890,9 +963,13 @@ def init_last_run_state():
 
     # Check if War Robots was collected today in history
     claimed_in_history = False
+    latest_history_ts = ""
     for h in load_history():
         if h.get("game") == "War Robots" and h.get("status") == "success":
-            if (h.get("timestamp") or "").startswith(today_str):
+            ts = h.get("timestamp") or ""
+            if not latest_history_ts:
+                latest_history_ts = ts
+            if ts.startswith(today_str):
                 claimed_in_history = True
                 break
 
@@ -925,8 +1002,21 @@ def init_last_run_state():
                     STATE["last_run_summary_ru"] = f"ПОСЛЕДНИЙ СБОР: {time_str} (НАГРАДЫ УЖЕ ЗАБРАНЫ ✓)"
                     STATE["last_run_summary_en"] = f"LAST RUN: {time_str} (ALL REWARDS CLAIMED ✓)"
                     STATE["last_run_status"] = "success"
+                return
             except Exception:
                 pass
+
+    # Fallback: populate summary from latest history entry when last_checks.json is missing
+    if latest_history_ts:
+        try:
+            fmt = "%Y-%m-%d %H:%M:%S" if len(latest_history_ts) > 16 else "%Y-%m-%d %H:%M"
+            t_obj = datetime.datetime.strptime(latest_history_ts, fmt)
+            time_str = t_obj.strftime("%H:%M")
+            STATE["last_run_summary_ru"] = f"ПОСЛЕДНИЙ СБОР: {time_str} (СОБРАНО ✓)"
+            STATE["last_run_summary_en"] = f"LAST RUN: {time_str} (COLLECTED ✓)"
+            STATE["last_run_status"] = "success"
+        except Exception:
+            pass
 
 init_last_run_state()
 
@@ -1014,25 +1104,29 @@ def api_get_status():
     }
 
 @app.post("/api/daemon/toggle")
-def api_daemon_toggle():
+def api_daemon_toggle(enabled: Optional[bool] = None):
     cfg = load_config()
     current = cfg.get("app", {}).get("daemon_enabled", False)
-    cfg["app"]["daemon_enabled"] = not current
+    new_val = bool(enabled) if enabled is not None else (not current)
+    cfg["app"]["daemon_enabled"] = new_val
     save_config(cfg)
-    status_str = "включен" if cfg["app"]["daemon_enabled"] else "выключен"
+    status_str = "включен" if new_val else "выключен"
     add_log("INFO", f"Фоновый демон сбора наград {status_str}.")
-    return {"status": "ok", "daemon_enabled": cfg["app"]["daemon_enabled"]}
+    return {"status": "ok", "daemon_enabled": new_val}
 
 @app.get("/api/logs")
 def api_get_logs(after: int = 0):
     with LOG_LOCK:
-        logs_slice = LOG_BUFFER[after:]
-        return {"logs": logs_slice, "total": len(LOG_BUFFER)}
+        rel = max(0, after - LOG_BASE_INDEX)
+        logs_slice = LOG_BUFFER[rel:]
+        return {"logs": logs_slice, "total": LOG_BASE_INDEX + len(LOG_BUFFER)}
 
 @app.post("/api/logs/clear")
 def api_clear_logs():
+    global LOG_BASE_INDEX
     with LOG_LOCK:
         LOG_BUFFER.clear()
+        LOG_BASE_INDEX = 0
     return {"status": "ok"}
 
 @app.get("/api/history")
@@ -1042,8 +1136,8 @@ def api_get_history():
 @app.post("/api/history/clear")
 def api_clear_history():
     try:
-        with open(HISTORY_PATH, "w", encoding="utf-8") as f:
-            json.dump([], f)
+        with FILE_LOCK:
+            _atomic_write_text(HISTORY_PATH, "[]")
         return {"status": "ok", "message": "History cleared"}
     except Exception as e:
         return JSONResponse(status_code=500, content={"message": f"Clear history error: {e}"})
@@ -1269,20 +1363,33 @@ def _run_collection_task(target: str = "all", force_head: bool = False, trigger_
         STATE["last_run_summary_ru"] = f"ПОСЛЕДНИЙ СБОР: {now_time} (ОШИБКА ⚠️)"
         STATE["last_run_summary_en"] = f"LAST RUN: {now_time} (ERROR ⚠️)"
         STATE["last_run_status"] = "error"
+        save_last_check("War Robots", "error", f"Critical error during collection: {e}")
         add_log("ERROR", f"Critical error during collection: {e}")
     finally:
+        STATE["last_daemon_run"] = time.time()
         STATE["is_running"] = False
         STATE["current_action"] = "idle"
 
-def run_collection_isolated(target: str = "all", force_head: bool = False, trigger_source: str = "manual") -> threading.Thread:
-    """Runs collection task in a fresh OS thread with clean asyncio state to prevent any loop conflicts."""
+def run_collection_isolated(target: str = "all", force_head: bool = False, trigger_source: str = "manual") -> Optional[threading.Thread]:
+    """Runs collection task in a fresh OS thread with clean asyncio state and mutex protection."""
+    if not COLLECTION_LOCK.acquire(blocking=False):
+        return None
+
+    STATE["is_running"] = True
+    STATE["current_action"] = f"Collecting rewards ({target})"
+
     def runner():
         try:
-            import asyncio
-            asyncio.set_event_loop(None)
-        except Exception:
-            pass
-        _run_collection_task(target=target, force_head=force_head, trigger_source=trigger_source)
+            try:
+                import asyncio
+                asyncio.set_event_loop(None)
+            except Exception:
+                pass
+            _run_collection_task(target=target, force_head=force_head, trigger_source=trigger_source)
+        finally:
+            STATE["is_running"] = False
+            STATE["current_action"] = "idle"
+            COLLECTION_LOCK.release()
 
     t = threading.Thread(target=runner, daemon=True)
     t.start()
@@ -1290,9 +1397,9 @@ def run_collection_isolated(target: str = "all", force_head: bool = False, trigg
 
 @app.post("/api/action/collect")
 def api_action_collect(target: str = "all", force_head: bool = False):
-    if STATE["is_running"]:
+    t = run_collection_isolated(target=target, force_head=force_head, trigger_source="gui")
+    if t is None:
         return JSONResponse(status_code=400, content={"message": "Operation already in progress!"})
-    run_collection_isolated(target=target, force_head=force_head, trigger_source="gui")
     return {"status": "started", "message": "Reward collection started!"}
 
 @app.post("/api/action/test-notify")
@@ -1338,7 +1445,8 @@ def daemon_worker():
             if check_is_overdue(cfg):
                 add_log("INFO", "[Daemon] Старт приложения: таймер наград уже истек. Запуск сбора...")
                 t = run_collection_isolated(target="all", force_head=False, trigger_source="daemon_startup")
-                t.join()
+                if t:
+                    t.join()
             else:
                 cd = api_get_cooldowns()
                 sec_left = cd.get("war_robots", {}).get("seconds_left", 0)
@@ -1363,13 +1471,18 @@ def daemon_worker():
             daemon_enabled = cfg.get("app", {}).get("daemon_enabled", False)
             if not daemon_enabled or STATE["is_running"]:
                 continue
+            if not cfg.get("games", {}).get("war_robots", {}).get("enabled", True):
+                continue
+
+            cd = api_get_cooldowns()
+            wr = cd.get("war_robots", {})
+            if wr.get("claimed", False) and wr.get("seconds_left", 0) > 0:
+                # Active cooldown: zero work, zero network
+                continue
 
             last_run = STATE.get("last_daemon_run", 0)
-
-            # Detect wake-up from sleep or hibernate (gap > 3 minutes)
             is_wake_up = gap > 180
 
-            # Check website cooldown timestamp
             checks = load_last_checks()
             wr_check = checks.get("War Robots", {})
             wr_status = wr_check.get("status_type", "")
@@ -1383,38 +1496,34 @@ def daemon_worker():
                 elif exact_sec is not None and unix_ts > 0:
                     reset_ts = unix_ts + exact_sec
 
-            # Debounce: 5-minute retry backoff for errors/no reset_ts; 25s minimum gap when tracking exact reset_ts
-            if wr_status == "error" or not reset_ts:
-                if now - last_run < 300:
-                    continue
-            else:
-                if now - last_run < 25:
-                    continue
-
             should_collect = False
             trigger_reason = ""
 
-            if reset_ts:
-                # Trust website data! Target time is reset_ts + 5s buffer
-                target_time = reset_ts + COOLDOWN_SAFETY_MARGIN_SEC
-                if now >= target_time:
+            if wr_status == "error":
+                if now - last_run >= 300:
                     should_collect = True
-                    trigger_reason = "daemon_cooldown_expired"
-            elif is_wake_up:
-                if check_is_overdue(cfg):
-                    should_collect = True
-                    trigger_reason = "daemon_wakeup"
-            else:
-                # Fallback: interval check if no exact timer was available from shop
+                    trigger_reason = "daemon_error_retry"
+            elif wr_status == "no_rewards":
                 interval_sec = max(1, int(cfg.get("app", {}).get("check_interval_hours", 12))) * 3600
-                if (now - last_run >= interval_sec) and check_is_overdue(cfg):
+                if is_wake_up or (now - last_run >= interval_sec):
                     should_collect = True
                     trigger_reason = "daemon_interval"
+            elif reset_ts:
+                target_time = reset_ts + COOLDOWN_SAFETY_MARGIN_SEC
+                if now >= target_time and (now - last_run >= 25):
+                    should_collect = True
+                    trigger_reason = "daemon_cooldown_expired"
+            else:
+                # Overdue without explicit reset_ts (e.g. last_checks.json missing and history reset just passed)
+                if last_run == 0 or (now - last_run >= 300):
+                    should_collect = True
+                    trigger_reason = "daemon_wakeup" if is_wake_up else "daemon_cooldown_expired"
 
             if should_collect:
                 add_log("INFO", f"[Daemon] Таймер отката наград истек (+{COOLDOWN_SAFETY_MARGIN_SEC}с запас для надежности). Запуск сбора...")
                 t = run_collection_isolated(target="all", force_head=False, trigger_source=trigger_reason)
-                t.join()
+                if t:
+                    t.join()
 
         except Exception as e:
             add_log("DEBUG", f"Daemon scheduler loop exception: {e}")
@@ -1476,6 +1585,14 @@ def open_app_window(app_url: str) -> Optional[subprocess.Popen]:
         webbrowser.open(app_url)
         return None
 
+TRAY_MANAGER_REF: Optional["TrayManager"] = None
+
+@app.post("/api/window/show")
+def api_window_show():
+    if TRAY_MANAGER_REF:
+        threading.Thread(target=TRAY_MANAGER_REF.show_window, daemon=True).start()
+    return {"status": "ok"}
+
 class TrayManager:
     """Manages the Windows notification area (System Tray) icon and context menu."""
     def __init__(self, app_url: str):
@@ -1485,18 +1602,17 @@ class TrayManager:
         self.first_minimize_notified = False
 
     def get_icon_image(self) -> Image.Image:
-        icon_path = BASE_DIR / "ui" / "assets" / "icon.ico"
-        if icon_path.exists():
-            try:
-                return Image.open(icon_path)
-            except Exception:
-                pass
-        png_path = BASE_DIR / "ui" / "assets" / "icon.png"
-        if png_path.exists():
-            try:
-                return Image.open(png_path)
-            except Exception:
-                pass
+        for icon_path in [
+            UI_DIR / "assets" / "icon.ico",
+            UI_DIR / "assets" / "icon.png",
+            BASE_DIR / "ui" / "assets" / "icon.ico",
+            BASE_DIR / "ui" / "assets" / "icon.png",
+        ]:
+            if icon_path.exists():
+                try:
+                    return Image.open(icon_path)
+                except Exception:
+                    pass
         # Dynamic fallback
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
@@ -1511,7 +1627,8 @@ class TrayManager:
         self.gui_process = open_app_window(self.app_url)
 
     def claim_now(self, icon=None, item=None):
-        if STATE["is_running"]:
+        t = run_collection_isolated(target="war_robots", force_head=False, trigger_source="tray")
+        if t is None:
             if self.icon:
                 try:
                     self.icon.notify("Сбор уже выполняется...", "WR Rewards Toolkit")
@@ -1519,7 +1636,6 @@ class TrayManager:
                     pass
             return
         add_log("INFO", "[Tray] Запуск сбора наград по команде из трея...")
-        run_collection_isolated(target="war_robots", force_head=False, trigger_source="tray")
         if self.icon:
             try:
                 self.icon.notify("Запущен фоновый сбор наград War Robots...", "WR Rewards Toolkit")
@@ -1580,7 +1696,9 @@ def start_gui(start_minimized: bool = False):
     app_cfg = cfg.get("app", {})
     should_minimize = start_minimized or app_cfg.get("start_minimized", False)
 
+    global TRAY_MANAGER_REF
     tray_mgr = TrayManager(app_url)
+    TRAY_MANAGER_REF = tray_mgr
     tray_mgr.setup_and_run()
 
     if not should_minimize:
@@ -1649,7 +1767,11 @@ def main():
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=1.0) as resp:
                     if resp.status == 200:
                         if not args.minimized:
-                            webbrowser.open(f"http://127.0.0.1:{port}")
+                            try:
+                                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/window/show", method="POST")
+                                urllib.request.urlopen(req, timeout=1.0)
+                            except Exception:
+                                webbrowser.open(f"http://127.0.0.1:{port}")
                         sys.exit(0)
             except Exception:
                 pass

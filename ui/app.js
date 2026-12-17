@@ -184,6 +184,7 @@ document.getElementById("btn-toggle-lang")?.addEventListener("click", () => {
   localStorage.setItem("app_lang", currentLanguage);
   applyLanguage();
   updateCooldownDisplay();
+  updateDaemonDisplay();
   showToast(currentLanguage === "ru" ? "Язык интерфейса: Русский" : "Language set to English", "info");
 });
 
@@ -279,18 +280,26 @@ async function saveFullConfig() {
   if (!currentConfig) return;
 
   currentConfig.app = currentConfig.app || {};
-  currentConfig.app.check_interval_hours = parseInt(document.getElementById("cfg-interval").value, 10) || 12;
+  const rawInterval = parseInt(document.getElementById("cfg-interval").value, 10) || 12;
+  const clampedInterval = Math.max(1, Math.min(48, rawInterval));
+  document.getElementById("cfg-interval").value = clampedInterval;
+  currentConfig.app.check_interval_hours = clampedInterval;
   currentConfig.app.headless = document.getElementById("cfg-headless").checked;
   currentConfig.app.screenshot_on_error = document.getElementById("cfg-screenshot").checked;
   currentConfig.app.daemon_enabled = document.getElementById("cfg-daemon-enabled").checked;
 
   currentConfig.games = {
+    ...(currentConfig.games || {}),
     war_robots: {
+      ...(currentConfig.games?.war_robots || {}),
       player_id: document.getElementById("dash-wr-player-id").value.trim(),
       platform: document.getElementById("dash-wr-platform").value,
       enabled: document.getElementById("dash-wr-enabled").checked
     }
   };
+
+  isDaemonEnabled = !!currentConfig.app.daemon_enabled;
+  updateDaemonDisplay();
 
   currentConfig.notifications = currentConfig.notifications || {};
   currentConfig.notifications.telegram = {
@@ -330,22 +339,32 @@ async function saveFullConfig() {
 
 document.getElementById("btn-save-settings")?.addEventListener("click", saveFullConfig);
 
-// Two-way sync on dashboard inputs
+// Two-way sync between dashboard and settings game profile inputs
 ["dash-wr-player-id", "dash-wr-platform", "dash-wr-enabled"].forEach(id => {
   const el = document.getElementById(id);
   if (el) {
     el.addEventListener("change", () => {
       if (id === "dash-wr-player-id") {
         document.getElementById("cfg-wr-player-id").value = el.value;
+      } else if (id === "dash-wr-platform") {
+        document.getElementById("cfg-wr-platform").value = el.value;
       }
       saveFullConfig();
     });
-    if (el.tagName === "INPUT" && el.type === "text") {
-      el.addEventListener("blur", () => {
-        document.getElementById("cfg-wr-player-id").value = el.value;
-        saveFullConfig();
-      });
-    }
+  }
+});
+
+["cfg-wr-player-id", "cfg-wr-platform"].forEach(id => {
+  const el = document.getElementById(id);
+  if (el) {
+    el.addEventListener("change", () => {
+      if (id === "cfg-wr-player-id") {
+        document.getElementById("dash-wr-player-id").value = el.value;
+      } else if (id === "cfg-wr-platform") {
+        document.getElementById("dash-wr-platform").value = el.value;
+      }
+      saveFullConfig();
+    });
   }
 });
 
@@ -534,6 +553,14 @@ async function triggerCollect(target = "all", forceHead = false) {
     }
   }
 
+  // Ensure any unsaved Pilot ID / toggle changes are persisted before starting collection
+  const savedId = currentConfig?.games?.war_robots?.player_id || "";
+  const savedEnabled = currentConfig?.games?.war_robots?.enabled ?? true;
+  if (wrId !== savedId || wrEnabled !== savedEnabled) {
+    document.getElementById("cfg-wr-player-id").value = wrId;
+    await saveFullConfig();
+  }
+
   try {
     const res = await fetch(`/api/action/collect?target=${target}&force_head=${forceHead}`, { method: "POST" });
     const data = await res.json();
@@ -581,6 +608,7 @@ document.getElementById("daemon-status-pill")?.addEventListener("click", async (
     const res = await fetch("/api/daemon/toggle", { method: "POST" });
     const data = await res.json();
     isDaemonEnabled = !!data.daemon_enabled;
+    if (currentConfig?.app) currentConfig.app.daemon_enabled = isDaemonEnabled;
     document.getElementById("cfg-daemon-enabled").checked = isDaemonEnabled;
     updateDaemonDisplay();
     showToast(isDaemonEnabled ? (currentLanguage === "ru" ? "Автосбор включен!" : "Auto-collect enabled!") : (currentLanguage === "ru" ? "Автосбор выключен" : "Auto-collect disabled"), "info");
@@ -589,11 +617,13 @@ document.getElementById("daemon-status-pill")?.addEventListener("click", async (
   }
 });
 
-document.getElementById("cfg-daemon-enabled")?.addEventListener("change", async () => {
+document.getElementById("cfg-daemon-enabled")?.addEventListener("change", async (e) => {
   try {
-    const res = await fetch("/api/daemon/toggle", { method: "POST" });
+    const enabled = !!e.target.checked;
+    const res = await fetch(`/api/daemon/toggle?enabled=${enabled}`, { method: "POST" });
     const data = await res.json();
     isDaemonEnabled = !!data.daemon_enabled;
+    if (currentConfig?.app) currentConfig.app.daemon_enabled = isDaemonEnabled;
     updateDaemonDisplay();
   } catch (err) {
     showToast(err.message, "error");
@@ -669,6 +699,9 @@ async function pollStatusAndLogs() {
     const lRes = await fetch(`/api/logs?after=${lastLogIndex}`);
     if (lRes.ok) {
       const lData = await lRes.json();
+      if (typeof lData.total === "number" && lData.total < lastLogIndex) {
+        lastLogIndex = 0;
+      }
       if (lData.logs && lData.logs.length > 0) {
         const terminal = document.getElementById("terminal-output");
         const miniLog = document.getElementById("mini-log");
@@ -688,7 +721,7 @@ async function pollStatusAndLogs() {
         if (miniLog) miniLog.innerText = `[${lastLog.time}] ${lastLog.message}`;
 
         terminal.scrollTop = terminal.scrollHeight;
-        lastLogIndex += lData.logs.length;
+        lastLogIndex = typeof lData.total === "number" ? lData.total : (lastLogIndex + lData.logs.length);
       }
     }
   } catch (e) {
